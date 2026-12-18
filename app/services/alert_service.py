@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import smtplib
+import time
 import uuid
 from datetime import datetime, timezone
 from email.message import EmailMessage
@@ -53,6 +54,13 @@ def _save_rules(rules: list[dict]) -> None:
 # CRUD
 # ---------------------------------------------------------------------------
 
+_eval_cache: dict[str, tuple[float, list[dict]]] = {}
+
+
+def clear_alert_cache() -> None:
+    _eval_cache.clear()
+
+
 def list_rules() -> list[dict]:
     """Return all alert rules, newest first."""
     return sorted(_load_rules(), key=lambda r: r.get("created_at", ""), reverse=True)
@@ -86,6 +94,7 @@ def create_rule(data: dict) -> dict:
     rules = _load_rules()
     rules.append(rule)
     _save_rules(rules)
+    clear_alert_cache()
     return rule
 
 
@@ -95,6 +104,7 @@ def delete_rule(rule_id: str) -> bool:
     if len(new_rules) == len(rules):
         return False
     _save_rules(new_rules)
+    clear_alert_cache()
     return True
 
 
@@ -104,6 +114,7 @@ def toggle_rule(rule_id: str) -> dict | None:
         if rule["id"] == rule_id:
             rule["active"] = not rule.get("active", True)
             _save_rules(rules)
+            clear_alert_cache()
             return rule
     return None
 
@@ -112,15 +123,23 @@ def toggle_rule(rule_id: str) -> dict | None:
 # Evaluation
 # ---------------------------------------------------------------------------
 
-def evaluate_rules(dataset) -> list[dict]:
+def evaluate_rules(dataset, max_cache_age_sec: float = 30.0) -> list[dict]:
     """
     Evaluate all active alert rules against *dataset* (a DatasetService).
     Returns a list of firing alert dicts with a ``matched_count`` field.
+    Results are cached for up to max_cache_age_sec to keep page navigation fast.
     """
     rules = _load_rules()
     active = [r for r in rules if r.get("active", True)]
     if not active:
         return []
+
+    cache_key = f"{dataset.path}_{len(rules)}"
+    now = time.monotonic()
+    if cache_key in _eval_cache:
+        timestamp, cached_firing = _eval_cache[cache_key]
+        if (now - timestamp) < max_cache_age_sec:
+            return cached_firing
 
     firing: list[dict] = []
     updated = False
@@ -153,6 +172,7 @@ def evaluate_rules(dataset) -> list[dict]:
     if updated:
         _save_rules(rules)
 
+    _eval_cache[cache_key] = (now, firing)
     return firing
 
 

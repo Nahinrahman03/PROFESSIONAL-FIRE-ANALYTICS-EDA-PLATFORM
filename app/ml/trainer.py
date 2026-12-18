@@ -136,7 +136,7 @@ def train_clustering(
     labels = model.fit_predict(X)
     elapsed = round(time.monotonic() - t0, 2)
 
-    sil = round(float(silhouette_score(X, labels, sample_size=min(5000, len(X)), random_state=42)), 4)
+    sil = round(float(silhouette_score(X, labels, sample_size=min(1000, len(X)), random_state=42)), 4)
     inertia = round(float(model.inertia_), 2)
 
     counts = {str(i): int((labels == i).sum()) for i in range(n_clusters)}

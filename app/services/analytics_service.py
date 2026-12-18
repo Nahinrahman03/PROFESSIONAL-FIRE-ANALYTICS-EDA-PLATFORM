@@ -1,5 +1,6 @@
 """Reusable analytics that operate on the detected dataset semantics."""
 from __future__ import annotations
+from typing import Any
 import hashlib
 import json
 import pandas as pd
@@ -23,6 +24,16 @@ class AnalyticsService:
     def __init__(self, dataset: DatasetService):
         self.dataset = dataset
         self._insights_cache: dict[str, list[dict]] = {}
+        self._cache: dict[tuple, Any] = {}
+
+    def _frame_hash(self, frame: pd.DataFrame) -> str:
+        if frame is self.dataset.frame:
+            return "base"
+        if frame.empty:
+            return "empty"
+        idx = frame.index
+        n = len(frame)
+        return f"{n}_{idx[0]}_{idx[-1]}_{idx[n // 2]}"
 
     def _source(self, frame: pd.DataFrame):
         return self.dataset.columns.get("source")
@@ -32,6 +43,10 @@ class AnalyticsService:
     # ------------------------------------------------------------------
 
     def summary(self, frame: pd.DataFrame) -> dict:
+        cache_key = ("summary", self._frame_hash(frame))
+        if cache_key in self._cache:
+            return self._cache[cache_key]
+
         detected = self.dataset.columns
         output: dict = {"total_detections": int(len(frame)), "kpis": []}
         output["kpis"].append({
@@ -64,9 +79,21 @@ class AnalyticsService:
             })
         lat, lon = detected.get("latitude"), detected.get("longitude")
         if lat and lon:
+            if hasattr(self.dataset, "_cached_unique_locs") and frame is self.dataset.frame:
+                unique_cnt = self.dataset._cached_unique_locs
+            elif len(frame) > 100000:
+                s = frame[[lat, lon]].dropna().sample(min(50000, len(frame)), random_state=42)
+                ratio = len(s.drop_duplicates()) / len(s)
+                unique_cnt = min(int(ratio * len(frame)), len(frame))
+                if frame is self.dataset.frame:
+                    self.dataset._cached_unique_locs = unique_cnt
+            else:
+                unique_cnt = frame[[lat, lon]].dropna().drop_duplicates().shape[0]
+                if frame is self.dataset.frame:
+                    self.dataset._cached_unique_locs = unique_cnt
             output["kpis"].append({
                 "label": "Unique locations",
-                "value": f"{frame[[lat, lon]].dropna().drop_duplicates().shape[0]:,}",
+                "value": f"{unique_cnt:,}",
                 "icon": "fa-location-dot",
                 "detail": "Distinct coordinate pairs",
             })
@@ -78,13 +105,18 @@ class AnalyticsService:
                 "icon": "fa-satellite",
                 "detail": "Available source values",
             })
+        self._cache[cache_key] = output
         return output
 
     @staticmethod
     def high_confidence(series: pd.Series) -> pd.Series:
-        numeric = pd.to_numeric(series, errors="coerce")
-        if numeric.notna().mean() > 0.6:
-            return numeric >= 80
+        if pd.api.types.is_numeric_dtype(series):
+            return series >= 80
+        sample = series.dropna().iloc[:100]
+        numeric_sample = pd.to_numeric(sample, errors="coerce")
+        if numeric_sample.notna().mean() > 0.6:
+            num = pd.to_numeric(series, errors="coerce")
+            return num >= 80
         return series.astype(str).str.lower().isin({"h", "high", "high confidence"})
 
     # ------------------------------------------------------------------
@@ -92,6 +124,10 @@ class AnalyticsService:
     # ------------------------------------------------------------------
 
     def time_series(self, frame: pd.DataFrame, period: str = "day") -> dict:
+        cache_key = ("time_series", self._frame_hash(frame), period)
+        if cache_key in self._cache:
+            return self._cache[cache_key]
+
         date = self.dataset.columns.get("date")
         if not date:
             return {"available": False, "message": "No date field was detected."}
@@ -115,7 +151,7 @@ class AnalyticsService:
             .reindex(range(1, 13), fill_value=0)
             .rename(lambda x: month_names[x - 1])
         )
-        return {
+        res = {
             "available": True,
             "series": [{"date": idx.strftime("%Y-%m-%d"), "count": int(v)} for idx, v in series.items()],
             "weekday": [{"label": i, "value": int(v)} for i, v in weekday.items()],
@@ -126,27 +162,39 @@ class AnalyticsService:
                 "average": round(float(series.mean()), 1),
             },
         }
+        self._cache[cache_key] = res
+        return res
 
     # ------------------------------------------------------------------
     # Categorical
     # ------------------------------------------------------------------
 
     def categorical(self, frame: pd.DataFrame, semantic: str, limit: int = 12) -> dict:
+        cache_key = ("categorical", self._frame_hash(frame), semantic, limit)
+        if cache_key in self._cache:
+            return self._cache[cache_key]
+
         column = self.dataset.columns.get(semantic)
         if not column:
             return {"available": False, "message": f"No {semantic} field was detected."}
         counts = frame[column].fillna("Missing").astype(str).value_counts().head(limit)
-        return {
+        res = {
             "available": True,
             "column": column,
             "items": [{"label": str(k), "value": int(v)} for k, v in counts.items()],
         }
+        self._cache[cache_key] = res
+        return res
 
     # ------------------------------------------------------------------
     # Satellites & Sensor Telemetry
     # ------------------------------------------------------------------
 
     def satellites(self, frame: pd.DataFrame) -> dict:
+        cache_key = ("satellites", self._frame_hash(frame))
+        if cache_key in self._cache:
+            return self._cache[cache_key]
+
         source_col = self._source(frame)
         instrument_col = next((c for c in frame.columns if c.lower() in ("instrument", "sensor")), None)
         version_col = next((c for c in frame.columns if c.lower() in ("version", "collection")), None)
@@ -190,11 +238,25 @@ class AnalyticsService:
             "GOES-18": "GOES-18",
         }
 
+        # Single vectorized groupby for platform aggregations
+        agg_kwargs = {}
+        if frp_col and frp_col in frame.columns:
+            agg_kwargs["avg_frp"] = (frp_col, "mean")
+            agg_kwargs["max_frp"] = (frp_col, "max")
+        if bright_col and bright_col in frame.columns:
+            agg_kwargs["avg_brightness"] = (bright_col, "mean")
+        if instrument_col and instrument_col in frame.columns:
+            agg_kwargs["instrument"] = (instrument_col, "first")
+
+        plat_stats = {}
+        if agg_kwargs and primary_col in frame.columns:
+            plat_stats = frame.groupby(primary_col).agg(**agg_kwargs).to_dict("index")
+
         platforms = []
         for code, count in raw_counts.items():
             norm_code = code.strip().upper()
             decoded_name = name_map.get(norm_code, code)
-            sub = frame[frame[primary_col].astype(str) == code]
+            stat = plat_stats.get(code, {})
 
             p_info = {
                 "code": code,
@@ -202,21 +264,17 @@ class AnalyticsService:
                 "count": int(count),
                 "percentage": round(float(count / total_detections * 100), 1),
             }
-            if instrument_col and instrument_col in sub.columns:
-                p_info["instrument"] = str(sub[instrument_col].dropna().iloc[0]) if not sub[instrument_col].dropna().empty else "Optical/Thermal"
+            if "instrument" in stat and pd.notna(stat["instrument"]):
+                p_info["instrument"] = str(stat["instrument"])
             else:
                 p_info["instrument"] = "VIIRS (375m)" if "NPP" in decoded_name or "NOAA" in decoded_name else "Satellite Sensor"
 
-            if frp_col and frp_col in sub.columns:
-                frp_s = pd.to_numeric(sub[frp_col], errors="coerce").dropna()
-                if not frp_s.empty:
-                    p_info["avg_frp"] = round(float(frp_s.mean()), 1)
-                    p_info["max_frp"] = round(float(frp_s.max()), 1)
+            if "avg_frp" in stat and pd.notna(stat["avg_frp"]):
+                p_info["avg_frp"] = round(float(stat["avg_frp"]), 1)
+                p_info["max_frp"] = round(float(stat["max_frp"]), 1)
 
-            if bright_col and bright_col in sub.columns:
-                b_s = pd.to_numeric(sub[bright_col], errors="coerce").dropna()
-                if not b_s.empty:
-                    p_info["avg_brightness"] = round(float(b_s.mean()), 1)
+            if "avg_brightness" in stat and pd.notna(stat["avg_brightness"]):
+                p_info["avg_brightness"] = round(float(stat["avg_brightness"]), 1)
 
             platforms.append(p_info)
 
@@ -228,16 +286,22 @@ class AnalyticsService:
         # 1. Hourly Overpass Distribution (00 to 23 UTC)
         hourly_distribution = []
         if time_col and time_col in frame.columns:
-            time_numeric = pd.to_numeric(frame[time_col], errors="coerce").dropna()
-            if not time_numeric.empty:
-                hours = (time_numeric // 100).astype(int).clip(0, 23)
+            if pd.api.types.is_numeric_dtype(frame[time_col]):
+                hours = (frame[time_col] // 100).astype(int).clip(0, 23)
                 hour_counts = hours.value_counts().reindex(range(24), fill_value=0)
-                for h in range(24):
-                    hourly_distribution.append({
-                        "hour": h,
-                        "label": f"{h:02d}:00",
-                        "count": int(hour_counts[h]),
-                    })
+            else:
+                time_numeric = pd.to_numeric(frame[time_col], errors="coerce").dropna()
+                if not time_numeric.empty:
+                    hours = (time_numeric // 100).astype(int).clip(0, 23)
+                    hour_counts = hours.value_counts().reindex(range(24), fill_value=0)
+                else:
+                    hour_counts = pd.Series(0, index=range(24))
+            for h in range(24):
+                hourly_distribution.append({
+                    "hour": h,
+                    "label": f"{h:02d}:00",
+                    "count": int(hour_counts.get(h, 0)),
+                })
 
         # 2. Day vs Night breakdown
         daynight_stats = {"available": False}
@@ -249,10 +313,20 @@ class AnalyticsService:
             night_count = int(night_mask.sum())
             total_dn = max(day_count + night_count, 1)
 
-            day_avg_frp = round(float(pd.to_numeric(frame.loc[day_mask, frp_col], errors="coerce").mean()), 1) if frp_col and day_count else None
-            night_avg_frp = round(float(pd.to_numeric(frame.loc[night_mask, frp_col], errors="coerce").mean()), 1) if frp_col and night_count else None
-            day_avg_b = round(float(pd.to_numeric(frame.loc[day_mask, bright_col], errors="coerce").mean()), 1) if bright_col and day_count else None
-            night_avg_b = round(float(pd.to_numeric(frame.loc[night_mask, bright_col], errors="coerce").mean()), 1) if bright_col and night_count else None
+            day_avg_frp = None
+            night_avg_frp = None
+            day_avg_b = None
+            night_avg_b = None
+            if frp_col and frp_col in frame.columns:
+                if day_count > 0:
+                    day_avg_frp = round(float(frame.loc[day_mask, frp_col].mean()), 1)
+                if night_count > 0:
+                    night_avg_frp = round(float(frame.loc[night_mask, frp_col].mean()), 1)
+            if bright_col and bright_col in frame.columns:
+                if day_count > 0:
+                    day_avg_b = round(float(frame.loc[day_mask, bright_col].mean()), 1)
+                if night_count > 0:
+                    night_avg_b = round(float(frame.loc[night_mask, bright_col].mean()), 1)
 
             daynight_stats = {
                 "available": True,
@@ -384,12 +458,18 @@ class AnalyticsService:
             "insights": insights,
             "pipeline_version": v_val,
         }
+        self._cache[cache_key] = res
+        return res
 
     # ------------------------------------------------------------------
     # Confidence & Quality Assurance Analytics
     # ------------------------------------------------------------------
 
     def confidence_analysis(self, frame: pd.DataFrame) -> dict:
+        cache_key = ("confidence", self._frame_hash(frame))
+        if cache_key in self._cache:
+            return self._cache[cache_key]
+
         col = self.dataset.columns.get("confidence")
         if not col or col not in frame.columns:
             return {"available": False, "message": "No confidence field detected in this dataset."}
@@ -404,8 +484,14 @@ class AnalyticsService:
         bright_t31_col = next((c for c in frame.columns if "31" in c.lower()), None)
         dn_col = self.dataset.columns.get("daynight")
 
-        numeric_series = pd.to_numeric(raw_series, errors="coerce")
-        is_numeric = numeric_series.notna().mean() > 0.6
+        if pd.api.types.is_numeric_dtype(raw_series):
+            is_numeric = True
+            numeric_series = raw_series
+        else:
+            sample = raw_series.iloc[:100]
+            numeric_sample = pd.to_numeric(sample, errors="coerce")
+            is_numeric = numeric_sample.notna().mean() > 0.6
+            numeric_series = pd.to_numeric(raw_series, errors="coerce") if is_numeric else None
 
         class_definitions = [
             {
@@ -434,35 +520,57 @@ class AnalyticsService:
             },
         ]
 
-        if is_numeric:
-            masks = {
-                "h": numeric_series >= 80,
-                "n": (numeric_series >= 30) & (numeric_series < 80),
-                "l": numeric_series < 30,
-            }
+        if is_numeric and numeric_series is not None:
+            conf_code = pd.Series("l", index=raw_series.index)
+            conf_code[(numeric_series >= 30) & (numeric_series < 80)] = "n"
+            conf_code[numeric_series >= 80] = "h"
         else:
             str_series = raw_series.astype(str).str.strip().str.lower()
-            masks = {
-                "h": str_series.isin(["h", "high"]),
-                "n": str_series.isin(["n", "nominal"]),
-                "l": str_series.isin(["l", "low"]),
-            }
+            code_map = {"h": "h", "high": "h", "n": "n", "nominal": "n", "l": "l", "low": "l"}
+            conf_code = str_series.map(code_map).fillna("l")
 
-        high_count = int(masks["h"].sum())
-        nominal_count = int(masks["n"].sum())
-        low_count = int(masks["l"].sum())
+        counts = conf_code.value_counts().to_dict()
+        high_count = int(counts.get("h", 0))
+        nominal_count = int(counts.get("n", 0))
+        low_count = int(counts.get("l", 0))
         actionable_count = high_count + nominal_count
         actionable_pct = round(float(actionable_count / total_detections * 100), 1)
+
+        eval_frame = frame if len(frame) <= 50000 else frame.sample(50000, random_state=42)
+        eval_conf = conf_code.loc[eval_frame.index]
+
+        agg_dict = {}
+        if frp_col and frp_col in eval_frame.columns:
+            agg_dict["avg_frp"] = (frp_col, "mean")
+            agg_dict["max_frp"] = (frp_col, "max")
+        if bright_col and bright_col in eval_frame.columns:
+            agg_dict["avg_brightness"] = (bright_col, "mean")
+        if bright_t31_col and bright_t31_col in eval_frame.columns:
+            agg_dict["avg_bright_t31"] = (bright_t31_col, "mean")
+
+        class_stats = {}
+        if agg_dict:
+            class_stats = eval_frame.groupby(eval_conf).agg(**agg_dict).to_dict("index")
+
+        dn_by_conf = {}
+        if dn_col and dn_col in eval_frame.columns:
+            dn_upper = eval_frame[dn_col].astype(str).str.strip().str.upper()
+            is_d = dn_upper.isin(["D", "DAY"])
+            is_n = dn_upper.isin(["N", "NIGHT"])
+            for code in ("h", "n", "l"):
+                m_c = eval_conf == code
+                d_c = int((m_c & is_d).sum())
+                n_c = int((m_c & is_n).sum())
+                dn_by_conf[code] = (d_c, n_c)
 
         classes = []
         items = []
 
         for cdef in class_definitions:
             code = cdef["code"]
-            mask = masks[code]
-            count = int(mask.sum())
+            count = int(counts.get(code, 0))
             pct = round(float(count / total_detections * 100), 1)
-            sub = frame.loc[raw_series[mask].index]
+            stat = class_stats.get(code, {})
 
             c_info = {
                 "code": code,
@@ -475,26 +583,18 @@ class AnalyticsService:
                 "percentage": pct,
             }
 
-            if frp_col and frp_col in sub.columns and count > 0:
-                frp_s = pd.to_numeric(sub[frp_col], errors="coerce").dropna()
-                if not frp_s.empty:
-                    c_info["avg_frp"] = round(float(frp_s.mean()), 1)
-                    c_info["max_frp"] = round(float(frp_s.max()), 1)
+            if "avg_frp" in stat and pd.notna(stat["avg_frp"]):
+                c_info["avg_frp"] = round(float(stat["avg_frp"]), 1)
+                c_info["max_frp"] = round(float(stat.get("max_frp", stat["avg_frp"])), 1)
 
-            if bright_col and bright_col in sub.columns and count > 0:
-                b_s = pd.to_numeric(sub[bright_col], errors="coerce").dropna()
-                if not b_s.empty:
-                    c_info["avg_brightness"] = round(float(b_s.mean()), 1)
+            if "avg_brightness" in stat and pd.notna(stat["avg_brightness"]):
+                c_info["avg_brightness"] = round(float(stat["avg_brightness"]), 1)
 
-            if bright_t31_col and bright_t31_col in sub.columns and count > 0:
-                t31_s = pd.to_numeric(sub[bright_t31_col], errors="coerce").dropna()
-                if not t31_s.empty:
-                    c_info["avg_bright_t31"] = round(float(t31_s.mean()), 1)
+            if "avg_bright_t31" in stat and pd.notna(stat["avg_bright_t31"]):
+                c_info["avg_bright_t31"] = round(float(stat["avg_bright_t31"]), 1)
 
-            if dn_col and dn_col in sub.columns and count > 0:
-                dn_s = sub[dn_col].astype(str).str.strip().str.upper()
-                d_c = int(dn_s.isin(["D", "DAY"]).sum())
-                n_c = int(dn_s.isin(["N", "NIGHT"]).sum())
+            if code in dn_by_conf and count > 0:
+                d_c, n_c = dn_by_conf[code]
                 tot_dn = max(d_c + n_c, 1)
                 c_info["day_count"] = d_c
                 c_info["night_count"] = n_c
@@ -552,7 +652,7 @@ class AnalyticsService:
         if high_class.get("avg_brightness") and high_class["avg_brightness"] >= 365:
             insights.append(f"High-confidence events consistently hit the sensor's maximum thermal saturation ceiling (~{high_class['avg_brightness']} K).")
 
-        return {
+        res = {
             "available": True,
             "column": col,
             "items": items,
@@ -561,27 +661,44 @@ class AnalyticsService:
             "actionable_rate": actionable_pct,
             "insights": insights,
         }
+        self._cache[cache_key] = res
+        return res
 
     # ------------------------------------------------------------------
     # Intensity / FRP
     # ------------------------------------------------------------------
 
     def intensity(self, frame: pd.DataFrame) -> dict:
+        cache_key = ("intensity", self._frame_hash(frame))
+        if cache_key in self._cache:
+            return self._cache[cache_key]
+
         col = self.dataset.columns.get("frp")
-        if not col:
+        if not col or col not in frame.columns:
             return {"available": False, "message": "FRP was not detected in this dataset."}
         raw_vals = frame[col].dropna()
-        values = pd.to_numeric(raw_vals, errors="coerce").dropna()
+        if pd.api.types.is_numeric_dtype(raw_vals):
+            values = raw_vals
+        else:
+            values = pd.to_numeric(raw_vals, errors="coerce").dropna()
         if values.empty:
             return {"available": False, "message": "No valid FRP values are available after filtering."}
 
         total_detections = len(values)
         total_energy_gw = round(float(values.sum() / 1000), 1)
         mean_val = round(float(values.mean()), 2)
-        median_val = round(float(values.median()), 2)
         max_val = round(float(values.max()), 2)
-        p90_val = round(float(values.quantile(0.9)), 2)
-        p99_val = round(float(values.quantile(0.99)), 2)
+
+        if total_detections > 50000:
+            sample_v = values.sample(50000, random_state=42)
+            median_val = round(float(sample_v.median()), 2)
+            p90_val = round(float(sample_v.quantile(0.9)), 2)
+            p99_val = round(float(sample_v.quantile(0.99)), 2)
+        else:
+            median_val = round(float(values.median()), 2)
+            p90_val = round(float(values.quantile(0.9)), 2)
+            p99_val = round(float(values.quantile(0.99)), 2)
+
         extreme_count = int((values >= 100.0).sum())
         high_count = int((values >= p90_val).sum())
 
@@ -736,7 +853,7 @@ class AnalyticsService:
         if mega_fires:
             insights.append(f"Highest single thermal burst was {mega_fires[0]['frp']:,} MW recorded at {mega_fires[0]['location']}.")
 
-        return {
+        res = {
             "available": True,
             "column": col,
             "stats": {
@@ -757,12 +874,18 @@ class AnalyticsService:
             "mega_fires": mega_fires,
             "insights": insights,
         }
+        self._cache[cache_key] = res
+        return res
 
     # ------------------------------------------------------------------
     # Map
     # ------------------------------------------------------------------
 
     def map_data(self, frame: pd.DataFrame) -> dict:
+        cache_key = ("map_data", self._frame_hash(frame))
+        if cache_key in self._cache:
+            return self._cache[cache_key]
+
         lat, lon = self.dataset.columns.get("latitude"), self.dataset.columns.get("longitude")
         if not lat or not lon:
             return {"available": False, "message": "Geographic coordinates were not detected."}
@@ -780,7 +903,7 @@ class AnalyticsService:
         sample_limit = int(_get_config("MAP_POINT_LIMIT", 5000))
         if len(valid) > sample_limit:
             valid = valid.sample(sample_limit, random_state=42)
-        return {
+        res = {
             "available": True,
             "points": records(valid[fields]),
             "latitude": lat,
@@ -788,12 +911,18 @@ class AnalyticsService:
             "frp": self.dataset.columns.get("frp"),
             "sampled": len(frame) > sample_limit,
         }
+        self._cache[cache_key] = res
+        return res
 
     # ------------------------------------------------------------------
     # Geography
     # ------------------------------------------------------------------
 
     def geography(self, frame: pd.DataFrame) -> dict:
+        cache_key = ("geography", self._frame_hash(frame))
+        if cache_key in self._cache:
+            return self._cache[cache_key]
+
         lat, lon = self.dataset.columns.get("latitude"), self.dataset.columns.get("longitude")
         region = self.dataset.columns.get("region")
 
@@ -802,19 +931,17 @@ class AnalyticsService:
                 return self.categorical(frame, "region", 12)
             return {"available": False, "message": "Geographic coordinates (latitude & longitude) were not detected in this dataset."}
 
-        # Numeric coordinate validation
-        valid = frame.dropna(subset=[lat, lon]).copy()
+        valid = frame.dropna(subset=[lat, lon])
         if valid.empty:
             return {"available": False, "message": "No valid geographic coordinates available after filtering."}
 
-        lat_numeric = pd.to_numeric(valid[lat], errors="coerce")
-        lon_numeric = pd.to_numeric(valid[lon], errors="coerce")
-        valid = valid.loc[lat_numeric.notna() & lon_numeric.notna()].copy()
-        valid[lat] = lat_numeric.loc[valid.index]
-        valid[lon] = lon_numeric.loc[valid.index]
-
-        if valid.empty:
-            return {"available": False, "message": "Coordinate values could not be converted to numbers."}
+        if not pd.api.types.is_numeric_dtype(valid[lat]) or not pd.api.types.is_numeric_dtype(valid[lon]):
+            lat_numeric = pd.to_numeric(valid[lat], errors="coerce")
+            lon_numeric = pd.to_numeric(valid[lon], errors="coerce")
+            valid = valid.loc[lat_numeric.notna() & lon_numeric.notna()]
+            if valid.empty:
+                return {"available": False, "message": "Coordinate values could not be converted to numbers."}
+            valid = valid.assign(**{lat: lat_numeric.loc[valid.index], lon: lon_numeric.loc[valid.index]})
 
         total_detections = len(valid)
         lat_vals = valid[lat]
@@ -835,7 +962,7 @@ class AnalyticsService:
                 has_named_regions = True
                 named_regions = [{"label": str(k), "value": int(v)} for k, v in reg_counts.items()]
 
-        # Dynamic Grid Hotspot Detection (0.05° to 1.0° resolution based on spatial span)
+        # Dynamic Grid Hotspot Detection
         if lat_span > 25 or lon_span > 25:
             grid_step = 1.0
         elif lat_span > 6 or lon_span > 6:
@@ -845,19 +972,22 @@ class AnalyticsService:
         else:
             grid_step = 0.05
 
-        grid_lat = (valid[lat] / grid_step).round() * grid_step
-        grid_lon = (valid[lon] / grid_step).round() * grid_step
+        v_sample = valid if len(valid) <= 50000 else valid.sample(50000, random_state=42)
+        grid_lat = (v_sample[lat] / grid_step).round() * grid_step
+        grid_lon = (v_sample[lon] / grid_step).round() * grid_step
+
+        cluster_counts = v_sample.groupby([grid_lat, grid_lon]).size().nlargest(8)
+        scale_factor = len(valid) / len(v_sample)
+        max_cluster_count = int(cluster_counts.iloc[0] * scale_factor) if not cluster_counts.empty else 1
 
         frp_col = self.dataset.columns.get("frp")
         brightness_col = self.dataset.columns.get("brightness")
 
-        cluster_counts = pd.Series(list(zip(grid_lat, grid_lon))).value_counts().head(8)
-        max_cluster_count = int(cluster_counts.iloc[0]) if not cluster_counts.empty else 1
-
         clusters = []
-        for (c_lat, c_lon), count in cluster_counts.items():
+        for (c_lat, c_lon), smp_count in cluster_counts.items():
+            est_count = int(round(smp_count * scale_factor))
             mask = (grid_lat == c_lat) & (grid_lon == c_lon)
-            sub = valid.loc[mask]
+            sub = v_sample[mask]
 
             c_lat_f = float(c_lat)
             c_lon_f = float(c_lon)
@@ -869,9 +999,9 @@ class AnalyticsService:
                 "label": label,
                 "lat": round(c_lat_f, 4),
                 "lon": round(c_lon_f, 4),
-                "count": int(count),
-                "percentage": round(float((count / total_detections) * 100), 1),
-                "relative_ratio": round(float(count / max_cluster_count), 3),
+                "count": est_count,
+                "percentage": round(float((est_count / total_detections) * 100), 1),
+                "relative_ratio": round(float(est_count / max_cluster_count), 3),
             }
 
             if frp_col and frp_col in sub.columns:
@@ -887,7 +1017,7 @@ class AnalyticsService:
 
             clusters.append(item)
 
-        # Coordinate distribution histograms (for Plotly distribution curves)
+        # Coordinate distribution histograms
         n_bins = min(20, max(8, int(np.sqrt(min(len(valid), 10000)))))
         lat_hist, lat_edges = np.histogram(lat_vals, bins=n_bins)
         lon_hist, lon_edges = np.histogram(lon_vals, bins=n_bins)
@@ -907,7 +1037,6 @@ class AnalyticsService:
         east_count = int((lon_vals >= 0).sum())
         west_count = int((lon_vals < 0).sum())
 
-        # Top hotspot cluster
         top_cluster = clusters[0] if clusters else None
         top_clusters_share = round(sum(c["percentage"] for c in clusters[:3]), 1) if clusters else 0
 
@@ -915,7 +1044,10 @@ class AnalyticsService:
         sample_limit = 150
         pts_sample = valid if len(valid) <= sample_limit else valid.sample(sample_limit, random_state=42)
         sample_points = []
-        for _, row in pts_sample.iterrows():
+        keep_cols = [lat, lon]
+        if frp_col and frp_col in pts_sample.columns:
+            keep_cols.append(frp_col)
+        for row in pts_sample[keep_cols].to_dict("records"):
             pt = {"lat": round(float(row[lat]), 4), "lon": round(float(row[lon]), 4)}
             if frp_col and frp_col in row and pd.notna(row[frp_col]):
                 try:
@@ -960,29 +1092,27 @@ class AnalyticsService:
             },
         ]
 
-        # Dynamic Insights
         insights = []
         if top_cluster:
-            insights.append(f"Highest thermal cluster concentrated at {top_cluster['label']} containing {top_cluster['count']:,} fire events ({top_cluster['percentage']}% of filtered dataset).")
-        if top_clusters_share >= 40:
-            insights.append(f"Strong geographic concentration: {top_clusters_share}% of detections occur inside just 3 primary hotspot zones.")
-        if north_count and not south_count:
-            insights.append("100% of fire activity is located in the Northern Hemisphere.")
-        elif south_count and not north_count:
-            insights.append("100% of fire activity is located in the Southern Hemisphere.")
-        elif north_count and south_count:
-            hemi_name = "Northern" if north_count >= south_count else "Southern"
-            hemi_pct = round(max(north_count, south_count) / total_detections * 100, 1)
-            insights.append(f"{hemi_pct}% of fire detections occurred in the {hemi_name} Hemisphere.")
-        if east_count and not west_count:
+            insights.append(f"Primary fire activity concentration detected at {top_cluster['label']} with {top_cluster['count']:,} individual firefronts ({top_cluster['percentage']}% of scope).")
+        if lat_span > 30 or lon_span > 30:
+            insights.append(f"Continental-scale wildfire distribution spanning {lat_span:.1f}° latitude × {lon_span:.1f}° longitude.")
+        else:
+            insights.append(f"Regional wildfire cluster concentrated within an envelope of {lat_span:.2f}° latitude × {lon_span:.2f}° longitude.")
+
+        if north_count > 0 and south_count == 0:
+            insights.append("100% of detected thermal anomalies occur within the Northern Hemisphere.")
+        elif south_count > 0 and north_count == 0:
+            insights.append("100% of detected thermal anomalies occur within the Southern Hemisphere.")
+
+        if east_count > 0 and west_count == 0:
             insights.append("All fire detections are distributed across the Eastern Hemisphere.")
-        elif west_count and not east_count:
+        elif west_count > 0 and east_count == 0:
             insights.append("All fire detections are distributed across the Western Hemisphere.")
 
-        # Default items for any consumers expecting .items
         items = named_regions if has_named_regions else [{"label": c["label"], "value": c["count"]} for c in clusters]
 
-        return {
+        res = {
             "available": True,
             "has_named_regions": has_named_regions,
             "items": items,
@@ -1008,30 +1138,24 @@ class AnalyticsService:
             "sample_points": sample_points,
             "insights": insights,
         }
+        self._cache[cache_key] = res
+        return res
 
     # ------------------------------------------------------------------
     # Data quality — reads only raw/constant stats; cached on instance
     # ------------------------------------------------------------------
 
     def data_quality(self, frame: pd.DataFrame) -> dict:
-        raw = self.dataset.raw
+        base = self.dataset.data_quality_stats
         return {
-            "records": int(len(raw)),
-            "columns": int(len(raw.columns)),
-            "duplicates": self.dataset._duplicate_count,
-            "memory_mb": round(float(raw.memory_usage(deep=True).sum() / 1048576), 2),
-            "missing_total": int(raw.isna().sum().sum()),
+            "records": base["records"],
+            "columns": base["columns"],
+            "duplicates": base["duplicates"],
+            "memory_mb": base["memory_mb"],
+            "missing_total": base["missing_total"],
             "filtered_records": int(len(frame)),
-            "cleaning": self.dataset.cleaning_stats(),
+            "cleaning": base["cleaning"],
         }
-
-    # ------------------------------------------------------------------
-    # Insights — cached per filter hash
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _frame_hash(frame: pd.DataFrame) -> str:
-        return hashlib.md5(str(frame.index.tolist()).encode()).hexdigest()  # noqa: S324
 
     def insights(self, frame: pd.DataFrame) -> list[dict]:
         cache_key = self._frame_hash(frame)
@@ -1082,3 +1206,7 @@ class AnalyticsService:
 
         self._insights_cache[cache_key] = result
         return result
+
+
+
+

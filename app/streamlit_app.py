@@ -515,7 +515,11 @@ with st.sidebar:
     )
 
     # Active Dataset Selector
-    available_datasets = list_available_datasets()
+    @st.cache_data(ttl=10, show_spinner=False)
+    def _get_available_datasets_cached():
+        return list_available_datasets()
+
+    available_datasets = _get_available_datasets_cached()
     if available_datasets:
         options = [d["name"] for d in available_datasets]
         current_name = Path(st.session_state.active_dataset_path).name
@@ -592,14 +596,13 @@ with st.sidebar:
 
     with st.expander("🔍 Filter Controls & Search", expanded=True):
         filter_params: dict = {}
+        opts = dataset.filter_options
 
         # Apply Quick Preset overrides
         if st.session_state.quick_preset == "Mega":
             filter_params["frp_min"] = 50.0
         elif st.session_state.quick_preset == "HighConf":
-            conf_c = detected.get("confidence")
-            if conf_c and frame[conf_c].notna().any():
-                filter_params["confidence"] = ["high", "h", "High"]
+            filter_params["confidence"] = ["high", "h", "High"]
 
         # Keyword Search
         search_query = st.text_input(
@@ -610,11 +613,10 @@ with st.sidebar:
         if search_query:
             filter_params["search"] = search_query
 
-        # Date Range Filter
-        date_col = detected.get("date")
-        if date_col and frame[date_col].notna().any():
-            min_date = frame[date_col].min().date()
-            max_date = frame[date_col].max().date()
+        # Date Range Filter (Instant precomputed options)
+        min_date = opts.get("date_min")
+        max_date = opts.get("date_max")
+        if min_date and max_date:
             date_range = st.date_input(
                 "Acquisition Date Range",
                 value=(min_date, max_date),
@@ -626,10 +628,9 @@ with st.sidebar:
                 filter_params["date_start"] = date_range[0].isoformat()
                 filter_params["date_end"] = date_range[1].isoformat()
 
-        # Source / Satellite Filter
-        source_col = detected.get("source")
-        if source_col and frame[source_col].notna().any():
-            source_opts = sorted(str(v) for v in frame[source_col].dropna().unique())
+        # Source / Satellite Filter (Instant precomputed unique values)
+        source_opts = opts.get("source", [])
+        if source_opts:
             selected_sources = st.multiselect(
                 "Satellite Platform",
                 options=source_opts,
@@ -639,10 +640,9 @@ with st.sidebar:
             if selected_sources:
                 filter_params["source"] = selected_sources
 
-        # Confidence Filter
-        conf_col = detected.get("confidence")
-        if conf_col and frame[conf_col].notna().any():
-            conf_opts = sorted(str(v) for v in frame[conf_col].dropna().unique())
+        # Confidence Filter (Instant precomputed options)
+        conf_opts = opts.get("confidence", [])
+        if conf_opts:
             selected_confs = st.multiselect(
                 "Confidence Tier",
                 options=conf_opts,
@@ -652,10 +652,10 @@ with st.sidebar:
             if selected_confs:
                 filter_params["confidence"] = selected_confs
 
-        # Day / Night Filter
-        daynight_col = detected.get("daynight")
-        if daynight_col and frame[daynight_col].notna().any():
-            daynight_opts = ["All"] + sorted(str(v) for v in frame[daynight_col].dropna().unique())
+        # Day / Night Filter (Instant precomputed options)
+        dn_opts = opts.get("daynight", [])
+        if dn_opts:
+            daynight_opts = ["All"] + dn_opts
             sel_daynight = st.selectbox(
                 "Solar Elevation (Day/Night)",
                 options=daynight_opts,
@@ -665,26 +665,24 @@ with st.sidebar:
             if sel_daynight != "All":
                 filter_params["daynight"] = sel_daynight
 
-        # FRP Range Slider
-        frp_col = detected.get("frp")
-        if frp_col and frame[frp_col].notna().any():
-            min_frp = float(frame[frp_col].min())
-            max_frp = float(frame[frp_col].max())
-            if max_frp > min_frp:
-                step = 0.5 if (max_frp - min_frp) < 100 else 1.0
-                frp_init = 50.0 if st.session_state.quick_preset == "Mega" else min_frp
-                frp_range = st.slider(
-                    "FRP Range (MW)",
-                    min_value=min_frp,
-                    max_value=max_frp,
-                    value=(frp_init, max_frp),
-                    step=step,
-                    key=f"frp_{st.session_state.filter_reset_trigger}",
-                )
-                if frp_range[0] > min_frp:
-                    filter_params["frp_min"] = frp_range[0]
-                if frp_range[1] < max_frp:
-                    filter_params["frp_max"] = frp_range[1]
+        # FRP Range Slider (Instant precomputed min / max)
+        min_frp = float(opts.get("frp_min", 0.0))
+        max_frp = float(opts.get("frp_max", 100.0))
+        if max_frp > min_frp:
+            step = 0.5 if (max_frp - min_frp) < 100 else 1.0
+            frp_init = 50.0 if st.session_state.quick_preset == "Mega" else min_frp
+            frp_range = st.slider(
+                "FRP Range (MW)",
+                min_value=min_frp,
+                max_value=max_frp,
+                value=(frp_init, max_frp),
+                step=step,
+                key=f"frp_{st.session_state.filter_reset_trigger}",
+            )
+            if frp_range[0] > min_frp:
+                filter_params["frp_min"] = frp_range[0]
+            if frp_range[1] < max_frp:
+                filter_params["frp_max"] = frp_range[1]
 
         # Reset Filters Button
         if st.button("🔄 Reset All Filters", use_container_width=True):
@@ -1020,7 +1018,7 @@ elif selected_view == "🗺️ Geospatial Map Explorer":
                     "Point Sample Limit",
                     min_value=500,
                     max_value=min(40000, len(valid_geo)),
-                    value=min(8000, len(valid_geo)),
+                    value=min(5000, len(valid_geo)),
                     step=500,
                     help="Sample points for fast rendering on high-density datasets.",
                 )
@@ -1180,15 +1178,12 @@ elif selected_view == "⏱️ Temporal Analysis":
 
         with col_diurnal:
             if time_col and filtered_frame[time_col].notna().any():
-                hours_series = (
-                    filtered_frame[time_col]
-                    .astype(str)
-                    .str.zfill(4)
-                    .str[:2]
-                    .str.extract(r"^(\d{1,2})")[0]
-                    .dropna()
-                    .astype(int)
-                )
+                s = filtered_frame[time_col]
+                if pd.api.types.is_numeric_dtype(s):
+                    hours_series = (s.dropna() // 100).clip(0, 23).astype(int)
+                else:
+                    hours_series = (pd.to_numeric(s, errors="coerce").dropna() // 100).clip(0, 23).astype(int)
+
                 hours_counts = hours_series.value_counts().reindex(range(24), fill_value=0).reset_index()
                 hours_counts.columns = ["hour", "detections"]
                 hours_counts["time_label"] = hours_counts["hour"].apply(lambda h: f"{h:02d}:00 UTC")
@@ -1234,8 +1229,12 @@ elif selected_view == "⏱️ Temporal Analysis":
         if time_col and date_col and filtered_frame[time_col].notna().any() and filtered_frame[date_col].notna().any():
             st.markdown("### 🔥 7×24 Temporal Fire Activity Heatmap Matrix")
             st.caption("Cross-tabulation of burning activity across days of the week and UTC satellite overpass hours.")
-            t_sample = filtered_frame.sample(min(40000, len(filtered_frame)), random_state=42) if len(filtered_frame) > 40000 else filtered_frame
-            hours_s = pd.to_numeric(t_sample[time_col].astype(str).str.zfill(4).str[:2], errors="coerce").fillna(0).astype(int).clip(0, 23)
+            t_sample = filtered_frame.sample(min(20000, len(filtered_frame)), random_state=42) if len(filtered_frame) > 20000 else filtered_frame
+            s_time = t_sample[time_col]
+            if pd.api.types.is_numeric_dtype(s_time):
+                hours_s = (s_time.fillna(0) // 100).clip(0, 23).astype(int)
+            else:
+                hours_s = (pd.to_numeric(s_time, errors="coerce").fillna(0) // 100).clip(0, 23).astype(int)
             weekdays_s = t_sample[date_col].dt.day_name()
             day_order = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
@@ -1373,13 +1372,26 @@ elif selected_view == "⚡ Fire Intensity (FRP)":
                 st.plotly_chart(fig_dn, use_container_width=True)
 
         with c_pareto:
-            valid_frp_vals = pd.to_numeric(filtered_frame[frp_col], errors="coerce").dropna().to_numpy()
-            if len(valid_frp_vals) > 50:
+            frp_s = filtered_frame[frp_col].dropna()
+            if len(frp_s) > 50:
+                if pd.api.types.is_numeric_dtype(frp_s):
+                    valid_frp_vals = frp_s.to_numpy(dtype=float)
+                else:
+                    valid_frp_vals = pd.to_numeric(frp_s, errors="coerce").dropna().to_numpy(dtype=float)
+
+                if len(valid_frp_vals) > 50000:
+                    valid_frp_vals = np.random.choice(valid_frp_vals, size=50000, replace=False)
+
                 frp_sorted = np.sort(valid_frp_vals)[::-1]
                 cum_frp = np.cumsum(frp_sorted)
                 total_frp = cum_frp[-1] if cum_frp[-1] > 0 else 1.0
                 pct_frp = cum_frp / total_frp * 100
                 pct_fires = np.linspace(0, 100, len(frp_sorted))
+
+                if len(pct_fires) > 600:
+                    idx_decimate = np.linspace(0, len(pct_fires) - 1, 600, dtype=int)
+                    pct_fires = pct_fires[idx_decimate]
+                    pct_frp = pct_frp[idx_decimate]
 
                 fig_pareto = go.Figure()
                 fig_pareto.add_trace(
@@ -1620,24 +1632,40 @@ elif selected_view == "📋 Data Overview & Quality":
         st.dataframe(filtered_frame.head(100), use_container_width=True)
 
     with tab_schema:
-        cols_df = pd.DataFrame([
-            {
-                "Column": col_name,
-                "Semantic Meaning": next((k for k, v in detected.items() if v == col_name), "General"),
-                "Data Type": str(filtered_frame[col_name].dtype),
-                "Non-Null Count": int(filtered_frame[col_name].notna().sum()),
-                "Unique Values": int(filtered_frame[col_name].nunique()),
-            }
-            for col_name in filtered_frame.columns
-        ])
+        if len(filtered_frame) == len(dataset.frame):
+            cached_fields = dataset.schema()["fields"]
+            cols_df = pd.DataFrame([
+                {
+                    "Column": f["name"],
+                    "Semantic Meaning": next((k for k, v in detected.items() if v == f["name"]), "General"),
+                    "Data Type": f["type"],
+                    "Non-Null Count": len(filtered_frame) - f["missing"],
+                    "Unique Values": f["unique"],
+                }
+                for f in cached_fields
+            ])
+        else:
+            sample_for_unique = filtered_frame if len(filtered_frame) <= 50000 else filtered_frame.sample(50000, random_state=42)
+            cols_df = pd.DataFrame([
+                {
+                    "Column": col_name,
+                    "Semantic Meaning": next((k for k, v in detected.items() if v == col_name), "General"),
+                    "Data Type": str(filtered_frame[col_name].dtype),
+                    "Non-Null Count": int(filtered_frame[col_name].notna().sum()),
+                    "Unique Values": int(sample_for_unique[col_name].nunique()),
+                }
+                for col_name in filtered_frame.columns
+            ])
         st.dataframe(cols_df, use_container_width=True)
 
     with tab_missing:
+        null_counts = filtered_frame.isna().sum()
+        total_rows = len(filtered_frame) or 1
         missing_df = pd.DataFrame([
             {
                 "Column": col,
-                "Missing Count": int(filtered_frame[col].isna().sum()),
-                "Missing %": round(float(filtered_frame[col].isna().mean() * 100), 2),
+                "Missing Count": int(null_counts[col]),
+                "Missing %": round(float((null_counts[col] / total_rows) * 100), 2),
             }
             for col in filtered_frame.columns
         ])
@@ -1673,11 +1701,21 @@ elif selected_view == "💾 Export & Download":
 
     render_telemetry_ribbon(filtered_frame, frame, detected)
 
+    @st.cache_data(show_spinner=False)
+    def _get_filtered_csv_bytes(df: pd.DataFrame) -> bytes:
+        buf = io.BytesIO()
+        df.to_csv(buf, index=False)
+        return buf.getvalue()
+
     d1, d2, d3 = st.columns(3)
     with d1:
-        csv_buffer = io.StringIO()
-        filtered_frame.to_csv(csv_buffer, index=False)
-        csv_bytes = csv_buffer.getvalue().encode("utf-8")
+        is_full = len(filtered_frame) == len(dataset.raw)
+        file_path = Path(dataset.path)
+        if is_full and file_path.suffix.lower() == ".csv" and file_path.exists():
+            csv_bytes = file_path.read_bytes()
+        else:
+            csv_bytes = _get_filtered_csv_bytes(filtered_frame)
+
         st.download_button(
             label=f"📥 Download CSV ({len(filtered_frame):,} rows)",
             data=csv_bytes,
@@ -1730,25 +1768,25 @@ elif selected_view == "💾 Export & Download":
         lon_c = detected.get("longitude")
         if lat_c and lon_c:
             sub_geo = filtered_frame.dropna(subset=[lat_c, lon_c])
-            if len(sub_geo) > 5000:
-                sub_geo = sub_geo.sample(5000, random_state=42)
+            if len(sub_geo) > 2500:
+                sub_geo = sub_geo.sample(2500, random_state=42)
 
-            features = []
             prop_cols = [c for c in sub_geo.columns if c not in (lat_c, lon_c)][:8]
-            for _, row in sub_geo.iterrows():
-                props = {}
-                for c in prop_cols:
-                    v = row[c]
-                    if pd.notna(v):
-                        props[c] = float(v) if isinstance(v, (float, np.floating)) else str(v)
-                features.append({
+            records = sub_geo[[lat_c, lon_c] + prop_cols].to_dict("records")
+            features = [
+                {
                     "type": "Feature",
                     "geometry": {
                         "type": "Point",
-                        "coordinates": [round(float(row[lon_c]), 5), round(float(row[lat_c]), 5)],
+                        "coordinates": [round(float(r[lon_c]), 5), round(float(r[lat_c]), 5)],
                     },
-                    "properties": props,
-                })
+                    "properties": {
+                        c: (float(r[c]) if isinstance(r[c], (float, np.floating)) else str(r[c]))
+                        for c in prop_cols if pd.notna(r[c])
+                    },
+                }
+                for r in records
+            ]
             geojson_str = json.dumps({"type": "FeatureCollection", "features": features})
             st.download_button(
                 label="🗺️ GeoJSON GIS Layer",

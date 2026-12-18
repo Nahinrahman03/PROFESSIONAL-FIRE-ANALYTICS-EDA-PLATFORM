@@ -62,7 +62,7 @@ class DatasetService:
             if self.path.suffix.lower() in (".xlsx", ".xls"):
                 frame = pd.read_excel(self.path)
             else:
-                frame = pd.read_csv(self.path, low_memory=False)
+                frame = pd.read_csv(self.path, low_memory=False, engine="c")
         except (OSError, UnicodeDecodeError, pd.errors.ParserError, Exception) as error:
             raise DatasetUnavailable("The dataset could not be read as a valid CSV or Excel file.") from error
         if frame.empty:
@@ -76,19 +76,47 @@ class DatasetService:
     @cached_property
     def frame(self) -> pd.DataFrame:
         """Processed base DataFrame — parsed dates/numerics. Never mutate this."""
-        f = self.raw.copy()
+        f = self.raw.copy(deep=False)
         date_col = self.columns.get("date")
         if date_col:
-            f[date_col] = pd.to_datetime(f[date_col], errors="coerce")
+            f[date_col] = pd.to_datetime(f[date_col], errors="coerce", cache=True)
         for key in ("latitude", "longitude", "frp", "brightness"):
             col = self.columns.get(key)
-            if col:
+            if col and not pd.api.types.is_numeric_dtype(f[col]):
                 f[col] = pd.to_numeric(f[col], errors="coerce")
         return f
 
     @cached_property
+    def filter_options(self) -> dict:
+        """Cached filter options so UI widgets never scan millions of rows on rerun."""
+        f = self.frame
+        options = {}
+        for semantic in ("source", "confidence", "daynight", "region"):
+            col = self.columns.get(semantic)
+            if col and col in f.columns:
+                options[semantic] = sorted(str(v) for v in f[col].dropna().unique())[:100]
+            else:
+                options[semantic] = []
+        for semantic in ("frp", "brightness"):
+            col = self.columns.get(semantic)
+            if col and col in f.columns and f[col].notna().any():
+                options[f"{semantic}_min"] = float(f[col].min())
+                options[f"{semantic}_max"] = float(f[col].max())
+            else:
+                options[f"{semantic}_min"] = 0.0
+                options[f"{semantic}_max"] = 100.0
+        date = self.columns.get("date")
+        if date and date in f.columns and f[date].notna().any():
+            options["date_min"] = f[date].min().date()
+            options["date_max"] = f[date].max().date()
+        else:
+            options["date_min"] = None
+            options["date_max"] = None
+        return options
+
+    @cached_property
     def _search_col(self) -> pd.Series | None:
-        """Pre-built concatenated string column for fast text search."""
+        """Pre-built concatenated string column for fast text search (lazy)."""
         searchable = [
             col for col in self.raw.columns
             if column_kind(self.frame[col], col, self.columns) in {"categorical", "text"}
@@ -120,6 +148,18 @@ class DatasetService:
         }
 
     @cached_property
+    def data_quality_stats(self) -> dict:
+        raw = self.raw
+        return {
+            "records": int(len(raw)),
+            "columns": int(len(raw.columns)),
+            "duplicates": self._duplicate_count,
+            "memory_mb": round(float(raw.memory_usage(index=True).sum() / 1048576), 2),
+            "missing_total": int(raw.isna().sum().sum()),
+            "cleaning": self.cleaning_stats(),
+        }
+
+    @cached_property
     def _cached_schema(self) -> dict:
         """Schema is immutable for a given loaded dataset — compute once."""
         rows = []
@@ -148,18 +188,21 @@ class DatasetService:
     @staticmethod
     def _make_filter_key(params: dict) -> str:
         """Stable hash of filter params for cache keying."""
+        if not params:
+            return "all"
         # Sort to ensure key is order-independent
         canonical = json.dumps(params, sort_keys=True, default=str)
         return hashlib.md5(canonical.encode()).hexdigest()  # noqa: S324 – not crypto
 
     def filter(self, params: dict) -> pd.DataFrame:
+        if not params or not any(v for v in params.values() if v not in (None, "", [], (None, None))):
+            return self.frame
+
         key = self._make_filter_key(params)
         if key in self._filter_cache:
             return self._filter_cache[key]
 
-        # Build a boolean mask; avoid copying the full frame until we slice
-        mask = pd.Series(True, index=self.frame.index)
-        has_filters = False
+        mask = None
 
         date_col = self.columns.get("date")
         if date_col:
@@ -167,37 +210,40 @@ class DatasetService:
             if start:
                 ts = pd.to_datetime(start, errors="coerce")
                 if ts is not pd.NaT:
-                    mask &= self.frame[date_col] >= ts
-                    has_filters = True
+                    date_mask = self.frame[date_col] >= ts
+                    mask = date_mask if mask is None else (mask & date_mask)
             if end:
                 ts = pd.to_datetime(end, errors="coerce")
                 if ts is not pd.NaT:
-                    mask &= self.frame[date_col] <= ts
-                    has_filters = True
+                    date_mask = self.frame[date_col] <= ts
+                    mask = date_mask if mask is None else (mask & date_mask)
 
         for semantic in ("source", "confidence", "daynight", "region"):
             column, selected = self.columns.get(semantic), params.get(semantic)
             if column and selected:
                 values = set(map(str, selected if isinstance(selected, list) else [selected]))
-                mask &= self.frame[column].astype(str).isin(values)
-                has_filters = True
+                col_s = self.frame[column] if self.frame[column].dtype == object else self.frame[column].astype(str)
+                col_mask = col_s.isin(values)
+                mask = col_mask if mask is None else (mask & col_mask)
 
         for semantic in ("frp", "brightness"):
             column = self.columns.get(semantic)
             if column:
-                if params.get(f"{semantic}_min") not in (None, ""):
-                    mask &= self.frame[column] >= float(params[f"{semantic}_min"])
-                    has_filters = True
-                if params.get(f"{semantic}_max") not in (None, ""):
-                    mask &= self.frame[column] <= float(params[f"{semantic}_max"])
-                    has_filters = True
+                min_val = params.get(f"{semantic}_min")
+                if min_val not in (None, ""):
+                    f_mask = self.frame[column] >= float(min_val)
+                    mask = f_mask if mask is None else (mask & f_mask)
+                max_val = params.get(f"{semantic}_max")
+                if max_val not in (None, ""):
+                    f_mask = self.frame[column] <= float(max_val)
+                    mask = f_mask if mask is None else (mask & f_mask)
 
         query = str(params.get("search", "")).strip().lower()
         if query and self._search_col is not None:
-            mask &= self._search_col.str.contains(query, regex=False, na=False)
-            has_filters = True
+            s_mask = self._search_col.str.contains(query, regex=False, na=False)
+            mask = s_mask if mask is None else (mask & s_mask)
 
-        result = self.frame[mask] if has_filters else self.frame
+        result = self.frame[mask] if mask is not None else self.frame
 
         # Evict oldest entry if cache is full
         if len(self._filter_cache) >= self._CACHE_SIZE:

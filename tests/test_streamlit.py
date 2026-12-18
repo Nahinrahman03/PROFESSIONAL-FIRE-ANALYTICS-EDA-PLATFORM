@@ -89,8 +89,22 @@ def test_streamlit_views_render():
     at = AppTest.from_file(str(app_path)).run(timeout=35)
     assert len(at.exception) == 0
 
-    # Test Fire Intensity page specifically (verifies trendline and stats)
-    at.sidebar.radio[0].set_value("⚡ Fire Intensity (FRP)").run(timeout=35)
-    assert len(at.exception) == 0
+    views_to_test = [
+        "🗺️ Geospatial Map Explorer",
+        "⏱️ Temporal Analysis",
+        "⚡ Fire Intensity (FRP)",
+        "🛡️ Confidence Analysis",
+        "🛰️ Satellite & Sensors",
+        "🌐 Geographic Insights",
+        "📋 Data Overview & Quality",
+        "💾 Export & Download",
+        "🧠 Machine Learning Engine",
+        "🔔 Alert Rules",
+        "ℹ️ Dataset & Platform",
+    ]
+
+    for view in views_to_test:
+        at.sidebar.radio[0].set_value(view).run(timeout=35)
+        assert len(at.exception) == 0, f"View '{view}' threw an exception: {at.exception}"
 
 

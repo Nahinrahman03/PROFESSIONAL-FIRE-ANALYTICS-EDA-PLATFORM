@@ -41,9 +41,9 @@ def build_regression_features(
     if len(y_raw) < 10:
         return None
 
-    # Downsample to prevent MemoryError on massive datasets
-    if len(y_raw) > 100000:
-        idx = np.random.default_rng(42).choice(len(y_raw), 100000, replace=False)
+    # Downsample to keep training sub-second while maintaining statistical power
+    if len(y_raw) > 25000:
+        idx = np.random.default_rng(42).choice(len(y_raw), 25000, replace=False)
         X_raw, y_raw = X_raw[idx], y_raw[idx]
 
     X = _impute_scale(X_raw)
@@ -87,9 +87,9 @@ def build_classification_features(
     if len(y_labels) < 20:
         return None
 
-    # Downsample to prevent MemoryError on massive datasets
-    if len(y_labels) > 100000:
-        idx = np.random.default_rng(42).choice(len(y_labels), 100000, replace=False)
+    # Downsample to keep training sub-second while maintaining statistical power
+    if len(y_labels) > 25000:
+        idx = np.random.default_rng(42).choice(len(y_labels), 25000, replace=False)
         X_raw, y_labels = X_raw[idx], y_labels[idx]
 
     le = LabelEncoder()
@@ -122,9 +122,9 @@ def build_clustering_features(
     if len(df_valid) < 20:
         return None
 
-    # Downsample to prevent MemoryError on massive datasets
-    if len(df_valid) > 50000:
-        df_valid = df_valid.sample(50000, random_state=42)
+    # Downsample to keep clustering snappy while capturing geographic distribution
+    if len(df_valid) > 20000:
+        df_valid = df_valid.sample(20000, random_state=42)
 
     X_raw = df_valid.values.astype(float)
     X = _impute_scale(X_raw)
